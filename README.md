@@ -21,6 +21,5 @@ cd Bayesian-ODE-Nanoparticle-Transport-NumPyro
 pip install -r requirements.txt
 python calibrate_nanoparticle_ode.py
 ```
-
 ## Posterior Predictive Calibration
 ![Posterior Predictive Transport](posterior_predictive_transport.png)
