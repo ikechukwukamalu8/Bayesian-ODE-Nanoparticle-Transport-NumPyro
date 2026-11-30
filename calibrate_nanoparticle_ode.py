@@ -9,9 +9,11 @@ Compartments:
     theta(t): Normalized protein corona maturation state in [0, 1]
 """
 
+import os
+os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
+
 import jax
 import jax.numpy as jnp
-from jax.experimental.ode import odeint
 import numpy as np
 import numpyro
 import numpyro.distributions as dist
@@ -19,15 +21,11 @@ from numpyro.infer import MCMC, NUTS, Predictive
 import arviz as az
 import matplotlib.pyplot as plt
 
-# Enable 64-bit precision for accurate ODE integration
-jax.config.update("jax_enable_x64", True)
-numpyro.set_host_device_count(2)
-
 
 # -------------------------------------------------------------------------
-# 1. Mechanistic State-Dependent ODE System
+# 1. Mechanistic State-Dependent ODE System (Fast JAX RK4 Solver)
 # -------------------------------------------------------------------------
-def nanoparticle_ode(state, t, params):
+def nanoparticle_ode(state, params):
     """
     Coupled ODEs where dynamic protein corona maturation theta(t) modifies
     vascular permeability and macrophage clearance rates over time.
@@ -50,8 +48,24 @@ def nanoparticle_ode(state, t, params):
     return jnp.array([dC1_dt, dC2_dt, dC3_dt, dtheta_dt])
 
 
-def simulate_system(ts, params, y0=jnp.array([100.0, 0.0, 0.0, 0.0])):
-    return odeint(nanoparticle_ode, y0, ts, params, rtol=1e-6, atol=1e-8)
+def simulate_system(ts, params, y0=jnp.array([100.0, 0.0, 0.0, 0.0]), substeps=10):
+    """Differentiable fixed-step RK4 solver compiled via jax.lax.scan."""
+    def step_fn(state, dt_pair):
+        t0, t1 = dt_pair
+        h = (t1 - t0) / substeps
+
+        def substep(s, _):
+            k1 = nanoparticle_ode(s, params)
+            k2 = nanoparticle_ode(s + 0.5 * h * k1, params)
+            k3 = nanoparticle_ode(s + 0.5 * h * k2, params)
+            k4 = nanoparticle_ode(s + h * k3, params)
+            return s + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4), None
+
+        next_state, _ = jax.lax.scan(substep, state, None, length=substeps)
+        return next_state, next_state
+
+    _, traj_rest = jax.lax.scan(step_fn, y0, (ts[:-1], ts[1:]))
+    return jnp.vstack([y0[None, :], traj_rest])
 
 
 # -------------------------------------------------------------------------
@@ -84,26 +98,21 @@ def generate_synthetic_data(seed=42):
 # 3. NumPyro Probabilistic Model (Bayesian Calibration)
 # -------------------------------------------------------------------------
 def bayesian_transport_model(ts, y_obs=None):
-    # Weakly informative positive priors on kinetic rate constants
     k12 = numpyro.sample("k12", dist.LogNormal(jnp.log(0.30), 0.5))
     k21 = numpyro.sample("k21", dist.LogNormal(jnp.log(0.15), 0.5))
     k13_base = numpyro.sample("k13_base", dist.LogNormal(jnp.log(0.25), 0.5))
     k31 = numpyro.sample("k31", dist.LogNormal(jnp.log(0.10), 0.5))
     k20_base = numpyro.sample("k20_base", dist.LogNormal(jnp.log(0.15), 0.5))
 
-    # Latent protein corona dynamics & state-coupling parameters
     k_corona = numpyro.sample("k_corona", dist.LogNormal(jnp.log(0.25), 0.5))
     alpha_clear = numpyro.sample("alpha_clear", dist.HalfNormal(2.0))
     alpha_uptake = numpyro.sample("alpha_uptake", dist.HalfNormal(2.0))
-
-    # Measurement noise scale
     sigma = numpyro.sample("sigma", dist.HalfNormal(5.0))
 
     params = jnp.array([k12, k21, k13_base, k31, k20_base, k_corona, alpha_clear, alpha_uptake])
     traj = simulate_system(ts, params)
     mean_conc = traj[:, :3]
 
-    # Likelihood over observed tissue-on-chip concentrations
     numpyro.sample("obs", dist.Normal(mean_conc, sigma), obs=y_obs)
 
 
@@ -111,22 +120,25 @@ def bayesian_transport_model(ts, y_obs=None):
 # 4. Run NUTS Inference, Diagnostics & Posterior Predictive Check
 # -------------------------------------------------------------------------
 def main():
-    ts, y_obs, true_params = generate_synthetic_data()
+    ts, y_obs, _ = generate_synthetic_data()
 
     kernel = NUTS(bayesian_transport_model, target_accept_prob=0.85)
-    mcmc = MCMC(kernel, num_warmup=500, num_samples=1000, num_chains=2, progress_bar=True)
+    mcmc = MCMC(kernel, num_warmup=400, num_samples=800, num_chains=2, progress_bar=True)
     mcmc.run(jax.random.PRNGKey(0), ts=ts, y_obs=y_obs)
 
     # Print MCMC Convergence Diagnostics (R-hat and Effective Sample Size)
     idata = az.from_numpyro(mcmc)
-    summary = az.summary(idata, var_names=["k12", "k21", "k13_base", "k31", "k20_base", "k_corona", "alpha_clear", "alpha_uptake", "sigma"])
+    summary = az.summary(
+        idata,
+        var_names=["k12", "k21", "k13_base", "k31", "k20_base", "k_corona", "alpha_clear", "alpha_uptake", "sigma"]
+    )
     print("\n=== MCMC Posterior Summary & Convergence Diagnostics ===")
     print(summary[["mean", "sd", "hdi_3%", "hdi_97%", "ess_bulk", "r_hat"]])
 
     # Posterior Predictive Simulation
     posterior_samples = mcmc.get_samples()
     ppc = Predictive(bayesian_transport_model, posterior_samples)(jax.random.PRNGKey(1), ts=ts)
-    y_ppc = np.array(ppc["obs"])  # shape: (num_samples, T, 3)
+    y_ppc = np.array(ppc["obs"])
 
     # Plot Posterior Predictive Fit with 95% Credible Intervals
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.5), dpi=150)
