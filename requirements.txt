@@ -1,0 +1,6 @@
+jax>=0.4.20
+jaxlib>=0.4.20
+numpyro>=0.13.2
+arviz>=0.17.0
+matplotlib>=3.8.0
+numpy>=1.26.0
