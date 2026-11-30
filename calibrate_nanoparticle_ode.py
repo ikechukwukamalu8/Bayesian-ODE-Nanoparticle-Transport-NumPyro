@@ -6,18 +6,15 @@ Compartments:
     C1(t): Central microfluidic perfusate concentration
     C2(t): Liver-on-chip concentration (reticuloendothelial clearance)
     C3(t): Target tissue-on-chip concentration
-    theta(t): Normalized protein corona maturation state in [0, 1]
+    theta(t): Normalized protein corona maturation state in
 """
-
-import os
-os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import numpyro
 import numpyro.distributions as dist
-from numpyro.infer import MCMC, NUTS, Predictive
+from numpyro.infer import MCMC, NUTS, Predictive, init_to_median
 import arviz as az
 import matplotlib.pyplot as plt
 
@@ -48,7 +45,7 @@ def nanoparticle_ode(state, params):
     return jnp.array([dC1_dt, dC2_dt, dC3_dt, dtheta_dt])
 
 
-def simulate_system(ts, params, y0=jnp.array([100.0, 0.0, 0.0, 0.0]), substeps=10):
+def simulate_system(ts, params, y0=jnp.array([100.0, 0.0, 0.0, 0.0]), substeps=6):
     """Differentiable fixed-step RK4 solver compiled via jax.lax.scan."""
     def step_fn(state, dt_pair):
         t0, t1 = dt_pair
@@ -98,16 +95,16 @@ def generate_synthetic_data(seed=42):
 # 3. NumPyro Probabilistic Model (Bayesian Calibration)
 # -------------------------------------------------------------------------
 def bayesian_transport_model(ts, y_obs=None):
-    k12 = numpyro.sample("k12", dist.LogNormal(jnp.log(0.30), 0.5))
-    k21 = numpyro.sample("k21", dist.LogNormal(jnp.log(0.15), 0.5))
-    k13_base = numpyro.sample("k13_base", dist.LogNormal(jnp.log(0.25), 0.5))
-    k31 = numpyro.sample("k31", dist.LogNormal(jnp.log(0.10), 0.5))
-    k20_base = numpyro.sample("k20_base", dist.LogNormal(jnp.log(0.15), 0.5))
+    k12 = numpyro.sample("k12", dist.LogNormal(jnp.log(0.30), 0.35))
+    k21 = numpyro.sample("k21", dist.LogNormal(jnp.log(0.15), 0.35))
+    k13_base = numpyro.sample("k13_base", dist.LogNormal(jnp.log(0.25), 0.35))
+    k31 = numpyro.sample("k31", dist.LogNormal(jnp.log(0.10), 0.35))
+    k20_base = numpyro.sample("k20_base", dist.LogNormal(jnp.log(0.15), 0.35))
 
-    k_corona = numpyro.sample("k_corona", dist.LogNormal(jnp.log(0.25), 0.5))
-    alpha_clear = numpyro.sample("alpha_clear", dist.HalfNormal(2.0))
-    alpha_uptake = numpyro.sample("alpha_uptake", dist.HalfNormal(2.0))
-    sigma = numpyro.sample("sigma", dist.HalfNormal(5.0))
+    k_corona = numpyro.sample("k_corona", dist.LogNormal(jnp.log(0.25), 0.35))
+    alpha_clear = numpyro.sample("alpha_clear", dist.HalfNormal(1.5))
+    alpha_uptake = numpyro.sample("alpha_uptake", dist.HalfNormal(1.5))
+    sigma = numpyro.sample("sigma", dist.HalfNormal(4.0))
 
     params = jnp.array([k12, k21, k13_base, k31, k20_base, k_corona, alpha_clear, alpha_uptake])
     traj = simulate_system(ts, params)
@@ -117,13 +114,25 @@ def bayesian_transport_model(ts, y_obs=None):
 
 
 # -------------------------------------------------------------------------
-# 4. Run NUTS Inference, Diagnostics & Posterior Predictive Check
+# 4. Run Vectorized NUTS Inference, Diagnostics & Posterior Predictive Check
 # -------------------------------------------------------------------------
 def main():
     ts, y_obs, _ = generate_synthetic_data()
 
-    kernel = NUTS(bayesian_transport_model, target_accept_prob=0.85)
-    mcmc = MCMC(kernel, num_warmup=400, num_samples=800, num_chains=2, progress_bar=True)
+    kernel = NUTS(
+        bayesian_transport_model,
+        target_accept_prob=0.80,
+        max_tree_depth=6,
+        init_strategy=init_to_median(num_samples=20)
+    )
+    mcmc = MCMC(
+        kernel,
+        num_warmup=300,
+        num_samples=600,
+        num_chains=2,
+        chain_method="vectorized",
+        progress_bar=True
+    )
     mcmc.run(jax.random.PRNGKey(0), ts=ts, y_obs=y_obs)
 
     # Print MCMC Convergence Diagnostics (R-hat and Effective Sample Size)
